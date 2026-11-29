@@ -4,10 +4,14 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { pathToFileURL } from 'node:url'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 
 const VERIFY_PROFILE = 'dev'
 const VERIFY_CMAKE_CONFIG = 'Debug'
+const RELEASE_PROFILE = 'release'
+// package / test-app 面向 eucli-run：stdout 只承载业务结果（package）或保持静默（test-app），失败信息一律走 stderr。
+const STDERR_ONLY_FAILURE_SUBCOMMANDS = new Set(['package', 'test-app'])
 
 function emit(payload, exitCode) {
   process.stdout.write(`${JSON.stringify(payload)}\n`)
@@ -20,6 +24,14 @@ function ok(data) {
 
 function fail(reason) {
   emit({ status: 'failed', reason: String(reason || '未知错误') }, 1)
+}
+
+function failStderr(sub, reason) {
+  if (STDERR_ONLY_FAILURE_SUBCOMMANDS.has(sub)) {
+    process.stderr.write(`${String(reason || '未知错误')}\n`)
+    process.exit(1)
+  }
+  fail(reason)
 }
 
 function requireEnv(name) {
@@ -536,6 +548,47 @@ async function cleanupWorktreeIntermediates(worktree) {
   }
 }
 
+// 防止 pubspec.lock 比 pubspec.yaml 旧而触发多余 pub get：统一把锁文件 mtime 调到清单之后。
+async function alignPubLockMtime(worktree) {
+  const yamlPath = path.join(worktree, 'pubspec.yaml')
+  const lockPath = path.join(worktree, 'pubspec.lock')
+  if (!fs.existsSync(yamlPath) || !fs.existsSync(lockPath)) return
+  try {
+    const ySt = fs.statSync(yamlPath)
+    const lSt = fs.statSync(lockPath)
+    if (lSt.mtimeMs <= ySt.mtimeMs) {
+      const t = new Date(ySt.mtimeMs + 1000)
+      await fsp.utimes(lockPath, t, t)
+    }
+  } catch {}
+}
+
+async function sha256FileHex(filePath) {
+  const hash = crypto.createHash('sha256')
+  await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(filePath)
+    stream.on('error', reject)
+    stream.on('data', chunk => hash.update(chunk))
+    stream.on('end', resolve)
+  })
+  return hash.digest('hex')
+}
+
+function buildNodeRunEnv(depsStore, buildDir, flutterBuildDir, fastIncremental = false) {
+  const env = flutterEnv(depsStore, buildDir, flutterBuildDir, fastIncremental)
+  const nodeOpts = [env.NODE_OPTIONS, '--preserve-symlinks', '--preserve-symlinks-main'].filter(Boolean).join(' ')
+  return { ...env, NODE_OPTIONS: nodeOpts }
+}
+
+async function importPackZipDirectory(worktree) {
+  const toolUrl = pathToFileURL(path.join(worktree, '.fast-window-dev-protocol', 'fast-window-dev-tool.mjs')).href
+  const tool = await import(toolUrl)
+  if (typeof tool.packZipDirectory !== 'function') {
+    throw new Error('fast-window-dev-tool.mjs 未导出 packZipDirectory')
+  }
+  return tool.packZipDirectory
+}
+
 async function cmdDeps() {
   const worktree = requireEnv('EUCLI_CF_WORKTREE')
   const depsDir = requireEnv('EUCLI_CF_DEPS_DIR')
@@ -601,9 +654,7 @@ async function cmdBuild() {
         fs.existsSync(path.join(flutterBuildDir, 'windows', 'x64', 'CMakeCache.txt')),
       )
 
-      const env = flutterEnv(depsStore, buildDir, flutterBuildDir, canFastPath)
-      const nodeOpts = [env.NODE_OPTIONS, '--preserve-symlinks', '--preserve-symlinks-main'].filter(Boolean).join(' ')
-      const runEnv = { ...env, NODE_OPTIONS: nodeOpts }
+      const runEnv = buildNodeRunEnv(depsStore, buildDir, flutterBuildDir, canFastPath)
 
       if (canFastPath) {
         await alignUnchangedWindowsMtimes(worktree, flutterBuildDir, exeName, seedMeta.windowsSourceHashes)
@@ -644,18 +695,7 @@ async function cmdBuild() {
         if (stageErr) throw stageErr
       } else {
         // Full dev profile build (also fixes pubspec.lock mtime > pubspec.yaml to avoid duplicate pub get)
-        const yamlPath = path.join(worktree, 'pubspec.yaml')
-        const lockPath = path.join(worktree, 'pubspec.lock')
-        if (fs.existsSync(yamlPath) && fs.existsSync(lockPath)) {
-          try {
-            const ySt = fs.statSync(yamlPath)
-            const lSt = fs.statSync(lockPath)
-            if (lSt.mtimeMs <= ySt.mtimeMs) {
-              const t = new Date(ySt.mtimeMs + 1000)
-              await fsp.utimes(lockPath, t, t)
-            }
-          } catch {}
-        }
+        await alignPubLockMtime(worktree)
         const stageScript = path.join(shortRoot, 'scripts', 'stage-app.mjs')
         await spawnCmd(
           'node',
@@ -678,6 +718,82 @@ async function cmdBuild() {
     await cleanupWorktreeIntermediates(worktree)
     restoreGeneratedFiles(snap)
   }
+}
+
+// 正式 Release 打包：在隔离的 release 构建区编译、装配、打原始 ZIP，输出供 eucli-run 消费的单行 JSON。
+async function cmdPackage() {
+  const worktree = requireEnv('EUCLI_CF_WORKTREE')
+  const buildDir = requireEnv('EUCLI_CF_BUILD_DIR')
+  const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
+  const releaseFlutterBuildDir = path.join(buildDir, 'release-flutter-build')
+  const releaseStageDir = path.join(buildDir, 'release-stage')
+  const releaseOutDir = path.join(buildDir, 'release-out')
+
+  await fsp.mkdir(buildDir, { recursive: true })
+  for (const dir of [releaseStageDir, releaseOutDir]) {
+    await fsp.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+
+  const snap = snapshotGeneratedFiles(worktree)
+  try {
+    await withCanonicalBuildEnv(worktree, buildDir, releaseFlutterBuildDir, async shortRoot => {
+      const runEnv = buildNodeRunEnv(depsStore, buildDir, releaseFlutterBuildDir)
+      await alignPubLockMtime(worktree)
+      await spawnCmd(
+        'node',
+        [
+          '--preserve-symlinks',
+          '--preserve-symlinks-main',
+          path.join(shortRoot, 'scripts', 'stage-app.mjs'),
+          '--profile',
+          RELEASE_PROFILE,
+          '--stage-dir',
+          releaseStageDir,
+        ],
+        { cwd: shortRoot, env: runEnv },
+      )
+    })
+
+    const packageDir = path.join(releaseStageDir, 'package')
+    const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'fw-app.json'), 'utf8'))
+    const appId = String(manifest.id || '').trim()
+    const version = String(manifest.version || '').trim()
+    const exeName = String(manifest?.package?.windowsExecutable || '').trim()
+    if (!appId || !version || !exeName) {
+      throw new Error('release 运行时清单缺少 id、version 或 package.windowsExecutable')
+    }
+    if (!fs.existsSync(path.join(packageDir, exeName))) {
+      throw new Error(`release 运行时清单指向的入口程序不存在: ${exeName}`)
+    }
+
+    const packZipDirectory = await importPackZipDirectory(worktree)
+    await fsp.mkdir(releaseOutDir, { recursive: true })
+    const zipName = `${appId}-${version}-windows.zip`
+    const zipPath = path.join(releaseOutDir, zipName)
+    await fsp.rm(zipPath, { force: true })
+    packZipDirectory(packageDir, zipPath)
+
+    return {
+      appId,
+      version,
+      zipName,
+      zipPath,
+      sha256: await sha256FileHex(zipPath),
+      sizeBytes: fs.statSync(zipPath).size,
+      stageDir: releaseStageDir,
+    }
+  } finally {
+    await cleanupWorktreeIntermediates(worktree)
+    restoreGeneratedFiles(snap)
+    await fsp.rm(releaseStageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+    await fsp.rm(releaseFlutterBuildDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {})
+  }
+}
+
+async function cmdTestApp() {
+  const worktree = requireEnv('EUCLI_CF_WORKTREE')
+  const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
+  await spawnCmd('flutter', ['test'], { cwd: worktree, env: flutterEnv(depsStore) })
 }
 
 async function cmdTest() {
@@ -714,6 +830,10 @@ async function main() {
     case 'build':
       ok(await cmdBuild())
       break
+    case 'package':
+      // 面向 eucli-run 的裸结果契约：只输出单行业务 JSON，不包 status/data 外壳。
+      process.stdout.write(`${JSON.stringify(await cmdPackage())}\n`)
+      break
     case 'start':
     case 'health':
     case 'stop':
@@ -724,9 +844,12 @@ async function main() {
       await cmdTest()
       ok()
       break
+    case 'test-app':
+      await cmdTestApp()
+      break
     default:
       fail(`未知适配器子命令: ${sub || '(空)'}`)
   }
 }
 
-main().catch(err => fail(err?.message || err))
+main().catch(err => failStderr(process.argv[2], err?.message || err))
