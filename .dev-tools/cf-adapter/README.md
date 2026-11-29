@@ -15,7 +15,7 @@
 由 `eucli-cf exec --branch <临时分支> -- node .dev-tools/cf-adapter/index.mjs package` 注入 `EUCLI_CF_WORKTREE`、`EUCLI_CF_BUILD_DIR`、`EUCLI_CF_DEPS_STORE` 后执行：
 
 1. 在独立的 `release-flutter-build` 构建区（与 verify 的 dev/Debug 基线彻底隔离）通过 `scripts/stage-app.mjs --profile release` 完成 Flutter Windows Release 编译与产物覆盖校验，并装配到 `release-stage`；
-2. 从 `release-stage/package/fw-app.json` 读取 `id`/`version`/`package.windowsExecutable`，调用 `.fast-window-dev-protocol/fast-window-dev-tool.mjs` 的 `packZipDirectory` 在 `release-out` 打出 `<appId>-<version>-windows.zip`，并计算 sha256；
+2. 从 `release-stage/package/fw-app.json` 读取 `id`/`version`/`package.windowsExecutable`，调用 `scripts/lib/v5-app-zip.mjs` 的 `packZipDirectory` 在 `release-out` 打出 `<appId>-<version>-windows.zip`，并计算 sha256；
 3. `finally` 统一清理工作树中间产物、还原自动生成文件，并删除 `release-stage` 与 `release-flutter-build`，仅保留 `release-out/<zipName>` 供上层发布读取。
 
 成功时 stdout 只有一行紧凑 JSON：
