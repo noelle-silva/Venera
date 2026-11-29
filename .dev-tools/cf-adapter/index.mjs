@@ -581,12 +581,12 @@ function buildNodeRunEnv(depsStore, buildDir, flutterBuildDir, fastIncremental =
 }
 
 async function importPackZipDirectory(worktree) {
-  const toolUrl = pathToFileURL(path.join(worktree, '.fast-window-dev-protocol', 'fast-window-dev-tool.mjs')).href
-  const tool = await import(toolUrl)
-  if (typeof tool.packZipDirectory !== 'function') {
-    throw new Error('fast-window-dev-tool.mjs 未导出 packZipDirectory')
+  const zipLibUrl = pathToFileURL(path.join(worktree, 'scripts', 'lib', 'v5-app-zip.mjs')).href
+  const zipLib = await import(zipLibUrl)
+  if (typeof zipLib.packZipDirectory !== 'function') {
+    throw new Error('scripts/lib/v5-app-zip.mjs 未导出 packZipDirectory')
   }
-  return tool.packZipDirectory
+  return zipLib.packZipDirectory
 }
 
 async function cmdDeps() {
@@ -627,7 +627,7 @@ async function cmdBuild() {
   await fsp.mkdir(buildDir, { recursive: true })
   await fsp.rm(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 
-  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, '.fast-window-dev-protocol', 'fw-app.json'), 'utf8'))
+  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, 'fw-app.json'), 'utf8'))
   const exeName = String(manifest?.package?.windowsExecutable || '').trim()
   if (!exeName) throw new Error('fw-app.json 缺少 package.windowsExecutable')
 
@@ -802,7 +802,7 @@ async function cmdTest() {
   const depsStore = requireEnv('EUCLI_CF_DEPS_STORE')
   const env = flutterEnv(depsStore, buildDir)
 
-  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, '.fast-window-dev-protocol', 'fw-app.json'), 'utf8'))
+  const manifest = JSON.parse(fs.readFileSync(path.join(worktree, 'fw-app.json'), 'utf8'))
   const exeName = String(manifest?.package?.windowsExecutable || '').trim()
   const exePath = path.join(buildDir, 'stage', 'package', exeName)
   if (!exeName || !fs.existsSync(exePath)) {
