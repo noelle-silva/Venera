@@ -435,6 +435,31 @@ function readFlutterSeedMeta(depsStore) {
   try { return JSON.parse(fs.readFileSync(metaPath, 'utf8')) } catch { return null }
 }
 
+function normalizeDrive(value) {
+  const m = String(value || '').trim().match(/^([A-Za-z]):$/)
+  return m ? `${m[1].toUpperCase()}:` : ''
+}
+
+// 种子 CMakeCache 的 CMAKE_HOME_DIRECTORY 绑定写入时的盘符；盘符不一致时复用必然触发 CMake 源目录冲突。
+function readSeedCMakeDrive(seedBuildDir) {
+  const cachePath = path.join(seedBuildDir, 'windows', 'x64', 'CMakeCache.txt')
+  if (!fs.existsSync(cachePath)) return ''
+  try {
+    const m = fs.readFileSync(cachePath, 'utf8').match(/^CMAKE_HOME_DIRECTORY:INTERNAL=([A-Za-z]):/m)
+    return m ? normalizeDrive(`${m[1]}:`) : ''
+  } catch {
+    return ''
+  }
+}
+
+// 清空目录内容但保留目录本身，避免打断 worktree/build 指向它的 junction。
+async function emptyDir(dir) {
+  await fsp.mkdir(dir, { recursive: true })
+  for (const entry of await fsp.readdir(dir)) {
+    await fsp.rm(path.join(dir, entry), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+}
+
 async function restoreSeedIntoBranch(worktree, depsStore, flutterBuildDir) {
   const seedBuild = path.join(depsStore, 'seed-flutter-build-dev')
   const seedEph = path.join(depsStore, 'seed-flutter-ephemeral-dev')
@@ -449,7 +474,7 @@ async function restoreSeedIntoBranch(worktree, depsStore, flutterBuildDir) {
   }
 }
 
-async function snapshotFlutterDevSeed(worktree, depsStore, flutterBuildDir, buildGraphFp) {
+async function snapshotFlutterDevSeed(worktree, depsStore, flutterBuildDir, buildGraphFp, canonicalDrive) {
   const seedBuild = path.join(depsStore, 'seed-flutter-build-dev')
   const seedEph = path.join(depsStore, 'seed-flutter-ephemeral-dev')
   const seedDartTool = path.join(depsStore, 'seed-flutter-dart-tool-dev')
@@ -480,6 +505,7 @@ async function snapshotFlutterDevSeed(worktree, depsStore, flutterBuildDir, buil
       metaPath,
       JSON.stringify({
         version: 'flutter-dev-seed-v1',
+        canonicalDrive,
         buildGraphFingerprint: buildGraphFp,
         windowsSourceHashes: computeWindowsSourceHashes(worktree),
         updatedAt: new Date().toISOString(),
@@ -503,7 +529,7 @@ async function withCanonicalBuildEnv(worktree, buildDir, flutterBuildDir, fn) {
   if (process.platform !== 'win32') {
     fs.symlinkSync(flutterBuildDir, buildLink, 'dir')
     try {
-      return await fn(worktree, false)
+      return await fn(worktree, '')
     } finally {
       await unlinkIfJunction(buildLink)
     }
@@ -530,7 +556,7 @@ async function withCanonicalBuildEnv(worktree, buildDir, flutterBuildDir, fn) {
 
   const shortRoot = drive ? path.join(`${drive}\\`, 'app') : worktree
   try {
-    return await fn(shortRoot, drive === 'Z:')
+    return await fn(shortRoot, drive)
   } finally {
     if (drive) {
       try { execFileSync('subst', [drive, '/D'], { stdio: 'ignore' }) } catch {}
@@ -634,19 +660,28 @@ async function cmdBuild() {
   const curFp = computeBuildGraphFingerprint(worktree)
   const seedMeta = readFlutterSeedMeta(depsStore)
   const seedBuildDir = path.join(depsStore, 'seed-flutter-build-dev')
+  const seedDrive = readSeedCMakeDrive(seedBuildDir) || normalizeDrive(seedMeta?.canonicalDrive)
   const seedValid = Boolean(seedMeta && seedMeta.version === 'flutter-dev-seed-v1' && seedMeta.buildGraphFingerprint === curFp && fs.existsSync(path.join(seedBuildDir, 'windows', 'x64', 'CMakeCache.txt')))
 
-  // Clone dev seed into empty branch flutter-build
   const branchAlreadyBuilt = fs.existsSync(path.join(flutterBuildDir, 'windows', 'x64', 'CMakeCache.txt'))
   let usedSeed = false
-  if (!branchAlreadyBuilt && seedValid) {
-    await restoreSeedIntoBranch(worktree, depsStore, flutterBuildDir)
-    usedSeed = true
-  }
 
   const snap = snapshotGeneratedFiles(worktree)
   try {
-    await withCanonicalBuildEnv(worktree, buildDir, flutterBuildDir, async (shortRoot, isCanonicalZ) => {
+    await withCanonicalBuildEnv(worktree, buildDir, flutterBuildDir, async (shortRoot, currentDrive) => {
+      const isCanonicalZ = currentDrive === 'Z:'
+
+      // Clone dev seed into empty branch flutter-build；种子 CMakeCache 绑定写入盘符，盘符不一致时复用必然冲突。
+      if (!branchAlreadyBuilt && seedValid) {
+        if (!seedDrive || seedDrive === currentDrive) {
+          await restoreSeedIntoBranch(worktree, depsStore, flutterBuildDir)
+          usedSeed = true
+        } else {
+          process.stderr.write(`[cf-adapter] 跳过复用 Flutter 种子：种子盘符 ${seedDrive} 与当前盘符 ${currentDrive || '(无)'} 不一致，改走当前盘符干净构建\n`)
+          await emptyDir(flutterBuildDir)
+        }
+      }
+
       const canFastPath = Boolean(
         process.platform === 'win32' &&
         isCanonicalZ &&
@@ -702,8 +737,10 @@ async function cmdBuild() {
           ['--preserve-symlinks', '--preserve-symlinks-main', stageScript, '--profile', VERIFY_PROFILE, '--stage-dir', stageDir],
           { cwd: shortRoot, env: runEnv },
         )
-        if (isCanonicalZ && !seedValid && !usedSeed) {
-          await snapshotFlutterDevSeed(worktree, depsStore, flutterBuildDir, curFp)
+        // 仅在首选盘符 Z: 或与种子盘符一致时回写，避免用回落盘符覆盖共享种子造成再度污染。
+        const canWriteSeed = isCanonicalZ || Boolean(currentDrive && currentDrive === seedDrive)
+        if (canWriteSeed && !usedSeed) {
+          await snapshotFlutterDevSeed(worktree, depsStore, flutterBuildDir, curFp, currentDrive)
           await snapshotPubLockCache(worktree, depsStore)
         }
       }
